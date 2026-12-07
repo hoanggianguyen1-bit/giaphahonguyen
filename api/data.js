@@ -10,7 +10,7 @@
 //   (BLOB_STORE_ID / BLOB_READ_WRITE_TOKEN do Vercel tự thêm khi kết nối kho Blob)
 
 import crypto from 'node:crypto';
-import { get, put, list, del, BlobPreconditionFailedError, BlobNotFoundError } from '@vercel/blob';
+import { get, head, put, list, del, BlobPreconditionFailedError, BlobNotFoundError } from '@vercel/blob';
 
 const DATA_PATH = 'giapha/data.json';
 const BACKUP_PREFIX = 'giapha/backups/';
@@ -68,9 +68,14 @@ function findRemovedItems(oldData, newData) {
   return { lostMembers, lostPhotos };
 }
 
-async function readCurrent() {
+// withEtag: lấy ETag qua head() — chỉ ETag của head()/put() mới dùng được cho ifMatch
+// (ETag trong kết quả get() là header HTTP thô, khác định dạng nên ifMatch luôn báo lệch).
+// head() chạy TRƯỚC get(): nếu có người ghi chen giữa hai lệnh, ETag cũ sẽ khiến put() từ chối (an toàn).
+async function readCurrent({ withEtag = false } = {}) {
+  let etag = null;
   let result;
   try {
+    if (withEtag) etag = (await head(DATA_PATH)).etag;
     result = await get(DATA_PATH, { access: 'private', useCache: false });
   } catch (err) {
     if (err instanceof BlobNotFoundError) return null;
@@ -78,7 +83,7 @@ async function readCurrent() {
   }
   if (!result || result.statusCode !== 200 || !result.stream) return null;
   const text = await new Response(result.stream).text();
-  return { doc: JSON.parse(text), etag: result.blob.etag };
+  return { doc: JSON.parse(text), etag };
 }
 
 async function pruneBackups() {
@@ -146,7 +151,7 @@ export async function POST(request) {
   const data = cleanData(body.data);
 
   try {
-    const cur = await readCurrent();
+    const cur = await readCurrent({ withEtag: true });
     const curVersion = cur ? Number(cur.doc.version) || 0 : 0;
 
     if (body.baseVersion !== curVersion) {
