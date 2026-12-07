@@ -96,6 +96,17 @@ async function pruneBackups() {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// Mô tả lỗi kho lưu trữ (không chứa bí mật) để dễ chẩn đoán khi cấu hình Vercel sai.
+function storageErrorDetail(err) {
+  const name = (err && err.name) || 'Error';
+  const msg = String((err && err.message) || '');
+  let hint = '';
+  if (/token|oidc|BLOB_STORE_ID|credential/i.test(msg)) hint = 'Chưa kết nối kho Blob với project (Storage → Connect), hoặc chưa Redeploy sau khi kết nối.';
+  else if (name === 'BlobStoreNotFoundError') hint = 'Không tìm thấy kho Blob — kiểm tra kho còn tồn tại và đã kết nối với project.';
+  else if (name === 'BlobAccessError' || /access|private|public/i.test(msg)) hint = 'Kho Blob phải được tạo ở chế độ Private.';
+  return { detail: `${name}: ${msg.slice(0, 200)}`, hint };
+}
+
 export async function GET() {
   try {
     const cur = await readCurrent();
@@ -103,7 +114,7 @@ export async function GET() {
     return json({ version: cur.doc.version, updatedAt: cur.doc.updatedAt, data: cur.doc.data });
   } catch (err) {
     console.error('Lỗi đọc dữ liệu:', err);
-    return json({ error: 'Không đọc được dữ liệu trên máy chủ.' }, 500);
+    return json({ error: 'Không đọc được dữ liệu trên máy chủ.', ...storageErrorDetail(err) }, 500);
   }
 }
 
@@ -200,6 +211,6 @@ export async function POST(request) {
     return json({ version: next.version, updatedAt: next.updatedAt });
   } catch (err) {
     console.error('Lỗi lưu dữ liệu:', err);
-    return json({ error: 'Máy chủ không lưu được dữ liệu, vui lòng thử lại.' }, 500);
+    return json({ error: 'Máy chủ không lưu được dữ liệu, vui lòng thử lại.', ...storageErrorDetail(err) }, 500);
   }
 }
