@@ -140,7 +140,7 @@
     <div class="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs">
       <span id="cloudSyncBadge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/30 border border-amber-200/25 text-amber-100">
         <span id="cloudSyncDot" class="w-2 h-2 rounded-full bg-stone-400"></span>
-        <span id="cloudSyncText">Chế độ lưu trên trình duyệt</span>
+        <span id="cloudSyncText">Đang kết nối máy chủ...</span>
       </span>
       <span id="roleBadge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-stone-900/70 border border-amber-200/30 text-amber-100 font-semibold">👁 Chế độ: Khách (Chỉ xem)</span>
       <button type="button" id="btnOpenAuthModal" onclick="openAuthModal()" class="px-3 py-1 rounded-full bg-amber-400 hover:bg-amber-300 text-mahogany-950 font-bold shadow-xs transition cursor-pointer">🔑 Đăng Nhập Sửa / Quản Trị</button>
@@ -650,11 +650,11 @@
 
       <div id="adminSecurityPanel" class="hidden space-y-3 pt-2 border-t border-stone-200">
         <div class="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
-          <strong>🔒 Bảo mật hardcode trên GitHub:</strong> Danh sách mã Quản trị viên và Quyền ghi được khóa cứng trong biến <code class="font-mono bg-white px-1 rounded">HARDCODED_ROLES</code> ở đầu file <code class="font-mono bg-white px-1 rounded">index.html</code> trên GitHub của bạn nên không ai bên ngoài có thể tự ý đổi mật khẩu.
+          <strong>🔒 Bảo mật:</strong> Mã Quản trị viên và Quyền ghi được khai báo trong biến môi trường <code class="font-mono bg-white px-1 rounded">ADMIN_PINS</code> và <code class="font-mono bg-white px-1 rounded">EDITOR_PINS</code> trên Vercel (Settings → Environment Variables), không nằm trong mã nguồn trang. Mỗi lần lưu, máy chủ giữ lại một bản sao lịch sử.
         </div>
         <div class="flex flex-wrap justify-end gap-2">
           <button type="button" onclick="forcePushAllToCloud()" class="px-3.5 py-2 rounded-lg bg-mahogany-700 hover:bg-mahogany-800 text-white text-xs font-bold cursor-pointer">
-            ☁️ Đẩy Toàn Bộ Dữ Liệu Lên Đám Mây
+            ☁️ Lưu Toàn Bộ Lên Máy Chủ
           </button>
         </div>
       </div>
@@ -681,17 +681,12 @@
 
 <script>
 // =========================================================================
-// CẤU HÌNH PHÂN QUYỀN HARDCODE TRÊN GITHUB (CHỈ SỬA MÃ TẠI ĐÂY)
-// =========================================================================
-const HARDCODED_ROLES = {
-  // 1. Mã Quản Trị Viên (Toàn quyền: Thêm, Sửa, Xóa thành viên, Khôi phục JSON)
-  adminPins: ["ADMIN1234"],
-
-  // 2. Danh sách Mã Quyền Ghi (Chỉ được Thêm & Sửa thông tin, KHÔNG được Xóa)
-  editorPins: ["GHICHEP2026", "TRUONGCHI01"]
-};
+// PHÂN QUYỀN & LƯU TRỮ: Mã truy cập KHÔNG còn nằm trong file này.
+// Mã được khai báo trong biến môi trường Vercel (ADMIN_PINS, EDITOR_PINS)
+// và được kiểm tra trên máy chủ tại api/data.js. Dữ liệu lưu trên Vercel Blob.
 // Mặc định khi mở web mà chưa đăng nhập: Quyền "Chỉ xem" (viewer)
 // =========================================================================
+const API_URL = '/api/data';
 
 const STORAGE_KEY = 'gia_pha_nguyen_dinh_v3';
 
@@ -942,14 +937,12 @@ let dragStartScrollTop = 0;
 
 // Trạng thái Phân Quyền & Đồng Bộ Đám Mây
 let currentRole = 'viewer'; // 'viewer' (Chỉ xem) | 'editor' (Quyền ghi) | 'admin' (Quản trị viên)
-let cloudBridge = {
-  ready: false,
-  user: null,
-  db: null,
-  fns: null,
-  appId: 'default-app-id',
-  isApplyingRemote: false
-};
+let sessionPin = '';          // Mã đã đăng nhập (gửi kèm khi lưu để máy chủ kiểm tra)
+let serverVersion = null;     // Phiên bản dữ liệu trên máy chủ (null = chưa tải được)
+let hasUnsavedChanges = false;
+let saveTimer = null;
+let saveInFlight = false;
+let savePending = false;
 
 function isAdmin() {
   return currentRole === 'admin';
@@ -1020,19 +1013,29 @@ function setCloudStatus(state, text) {
 function restoreSessionRole() {
   try {
     const savedRole = sessionStorage.getItem('giapha_session_role');
-    if (savedRole === 'admin' || savedRole === 'editor') {
+    const savedPin = sessionStorage.getItem('giapha_session_pin') || '';
+    if ((savedRole === 'admin' || savedRole === 'editor') && savedPin) {
       currentRole = savedRole;
+      sessionPin = savedPin;
     }
   } catch (_) {}
 }
 
-function setSessionRole(role) {
+function setSessionRole(role, pin = '') {
   currentRole = role;
+  sessionPin = role === 'viewer' ? '' : pin;
   try {
-    sessionStorage.setItem('giapha_session_role', role);
+    if (role === 'viewer') {
+      sessionStorage.removeItem('giapha_session_role');
+      sessionStorage.removeItem('giapha_session_pin');
+    } else {
+      sessionStorage.setItem('giapha_session_role', role);
+      sessionStorage.setItem('giapha_session_pin', sessionPin);
+    }
   } catch (_) {}
   updateRoleUI();
   renderAll();
+  if (canWriteData() && hasUnsavedChanges) scheduleServerSave();
 }
 
 function openAuthModal() {
@@ -1057,25 +1060,37 @@ function openAuthModal() {
   document.getElementById('authModal').classList.remove('hidden');
 }
 
-function submitPinLogin() {
+async function submitPinLogin() {
   const pin = document.getElementById('login_pinInput').value.trim();
   if (!pin) {
     showToast('Vui lòng nhập mã truy cập!', 'error');
     return;
   }
-  const adminList = Array.isArray(HARDCODED_ROLES.adminPins) ? HARDCODED_ROLES.adminPins : [];
-  const editorList = Array.isArray(HARDCODED_ROLES.editorPins) ? HARDCODED_ROLES.editorPins : [];
+  let res, out;
+  try {
+    res = await fetch(API_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'login', pin })
+    });
+    out = await res.json().catch(() => ({}));
+  } catch (_) {
+    showToast('Không kết nối được máy chủ, chưa thể đăng nhập.', 'error');
+    return;
+  }
 
-  if (adminList.includes(pin)) {
-    setSessionRole('admin');
+  if (res.ok && out.role === 'admin') {
+    setSessionRole('admin', pin);
     closeModal('authModal');
     showToast('Đăng nhập thành công với quyền Quản Trị Viên (Toàn quyền)!');
-  } else if (editorList.includes(pin)) {
-    setSessionRole('editor');
+  } else if (res.ok && out.role === 'editor') {
+    setSessionRole('editor', pin);
     closeModal('authModal');
     showToast('Đăng nhập thành công với Quyền Ghi (Thêm & Sửa)!');
-  } else {
+  } else if (res.status === 401) {
     showToast('Mã truy cập không chính xác!', 'error');
+  } else {
+    showToast(out.error || `Lỗi máy chủ (${res.status}), chưa thể đăng nhập.`, 'error');
   }
 }
 
@@ -1090,44 +1105,146 @@ async function forcePushAllToCloud() {
     showToast('Chỉ Quản Trị Viên mới có quyền thực hiện thao tác này.', 'error');
     return;
   }
-  await syncAllDataToCloud(true);
+  if (serverVersion === null) await loadFromServer();
+  hasUnsavedChanges = true;
+  await pushToServer();
 }
 
-async function syncAllDataToCloud(notify = false) {
-  if (!cloudBridge.ready || !cloudBridge.user || !cloudBridge.db || !cloudBridge.fns) return;
-  if (cloudBridge.isApplyingRemote) return;
+// ======================= LƯU TRỮ TRÊN MÁY CHỦ (VERCEL BLOB) =======================
+
+function writeLocalCache() {
   try {
-    setCloudStatus('syncing', 'Đang đồng bộ lên đám mây...');
-    const { doc, setDoc, collection, getDocs, deleteDoc } = cloudBridge.fns;
-
-    const metaRef = doc(cloudBridge.db, 'artifacts', cloudBridge.appId, 'public', 'data', 'giapha_config', 'main');
-    await setDoc(metaRef, {
-      familyMeta: appData.familyMeta,
-      familyIntro: appData.familyIntro,
-      updatedAt: new Date().toISOString()
-    });
-
-    const membersCol = collection(cloudBridge.db, 'artifacts', cloudBridge.appId, 'public', 'data', 'giapha_members');
-    const existingSnap = await getDocs(membersCol);
-    const currentIds = new Set(appData.members.map(m => m.id));
-
-    for (const d of existingSnap.docs) {
-      if (!currentIds.has(d.id)) {
-        await deleteDoc(doc(cloudBridge.db, 'artifacts', cloudBridge.appId, 'public', 'data', 'giapha_members', d.id));
-      }
-    }
-
-    for (const m of appData.members) {
-      await setDoc(doc(cloudBridge.db, 'artifacts', cloudBridge.appId, 'public', 'data', 'giapha_members', m.id), m);
-    }
-
-    setCloudStatus('online', 'Đã đồng bộ đám mây');
-    if (notify) showToast('Đã đồng bộ toàn bộ dữ liệu gia phả lên đám mây!');
-  } catch (err) {
-    console.error('Lỗi đồng bộ đám mây:', err);
-    setCloudStatus('offline', 'Lưu cục bộ (Chưa kết nối mây)');
+    const serialized = JSON.stringify(appData);
+    localStorage.setItem(STORAGE_KEY, serialized);
+    window.name = 'GIAPHA_BACKUP:' + serialized;
+  } catch (e) {
+    showToast('Bộ nhớ trình duyệt gần đầy, hãy tải tệp sao lưu .JSON về máy!', 'error');
   }
 }
+
+function applyServerData(data, version) {
+  const intro = data.familyIntro || {};
+  appData = {
+    familyMeta: data.familyMeta,
+    familyIntro: {
+      preface: intro.preface || '',
+      origin: intro.origin || '',
+      photos: Array.isArray(intro.photos) ? intro.photos : []
+    },
+    members: data.members
+  };
+  serverVersion = version;
+  normalizeAllMembersSpouses();
+  writeLocalCache();
+  renderAll();
+}
+
+async function loadFromServer({ quiet = false } = {}) {
+  if (!quiet) setCloudStatus('syncing', 'Đang tải dữ liệu từ máy chủ...');
+  try {
+    const res = await fetch(API_URL, { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const out = await res.json();
+    if (out.data) {
+      if (out.version !== serverVersion) applyServerData(out.data, out.version);
+      setCloudStatus('online', `Đã đồng bộ với máy chủ (bản ${out.version})`);
+    } else {
+      serverVersion = 0;
+      setCloudStatus('offline', 'Máy chủ chưa có dữ liệu — Quản trị viên hãy bấm "Lưu Toàn Bộ Lên Máy Chủ"');
+    }
+  } catch (err) {
+    console.error('Không tải được dữ liệu từ máy chủ:', err);
+    if (!quiet) setCloudStatus('offline', 'Không kết nối được máy chủ — đang xem bản lưu trên máy này');
+  }
+}
+
+function scheduleServerSave() {
+  clearTimeout(saveTimer);
+  setCloudStatus('syncing', 'Đang chờ lưu lên máy chủ...');
+  saveTimer = setTimeout(() => { saveTimer = null; pushToServer(); }, 800);
+}
+
+async function pushToServer() {
+  if (saveInFlight) { savePending = true; return; }
+  if (!canWriteData() || !hasUnsavedChanges) return;
+  if (serverVersion === null) {
+    setCloudStatus('offline', 'Chưa kết nối máy chủ — thay đổi mới chỉ lưu trên máy này');
+    return;
+  }
+
+  const body = JSON.stringify({
+    action: 'save',
+    pin: sessionPin,
+    baseVersion: serverVersion,
+    data: { familyMeta: appData.familyMeta, familyIntro: appData.familyIntro, members: appData.members }
+  });
+  if (body.length > 4 * 1024 * 1024) {
+    setCloudStatus('offline', 'Dữ liệu quá lớn — chưa lưu lên máy chủ');
+    showToast('Dữ liệu vượt 4MB (thường do quá nhiều ảnh tư liệu). Hãy xóa bớt ảnh rồi thử lại.', 'error');
+    return;
+  }
+
+  saveInFlight = true;
+  savePending = false;
+  hasUnsavedChanges = false;
+  setCloudStatus('syncing', 'Đang lưu lên máy chủ...');
+
+  try {
+    const res = await fetch(API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const out = await res.json().catch(() => ({}));
+
+    if (res.ok) {
+      serverVersion = out.version;
+      setCloudStatus('online', `Đã lưu lên máy chủ (bản ${out.version})`);
+    } else if (res.status === 409) {
+      savePending = false;
+      if (out.data) applyServerData(out.data, out.version);
+      else serverVersion = out.version || 0;
+      setCloudStatus('online', `Đã tải bản mới nhất từ máy chủ (bản ${serverVersion})`);
+      showToast('Có người khác vừa cập nhật gia phả. Đã tải bản mới nhất — vui lòng thực hiện lại thay đổi vừa rồi.', 'error');
+    } else if (res.status === 401) {
+      hasUnsavedChanges = true;
+      setSessionRole('viewer');
+      setCloudStatus('offline', 'Chưa lưu lên máy chủ — cần đăng nhập lại');
+      showToast('Mã đăng nhập không còn hợp lệ. Vui lòng đăng nhập lại để lưu thay đổi.', 'error');
+    } else if (res.status === 403) {
+      savePending = false;
+      setCloudStatus('offline', 'Thay đổi bị từ chối');
+      showToast(out.error || 'Bạn không có quyền thực hiện thay đổi này.', 'error');
+      await loadFromServer();
+    } else {
+      hasUnsavedChanges = true;
+      setCloudStatus('offline', 'Lưu lên máy chủ thất bại — sẽ tự thử lại');
+      showToast(out.error || (res.status === 413 ? 'Dữ liệu quá lớn, hãy xóa bớt ảnh tư liệu.' : `Lỗi máy chủ (${res.status}), chưa lưu được.`), 'error');
+    }
+  } catch (err) {
+    hasUnsavedChanges = true;
+    setCloudStatus('offline', 'Mất kết nối — chưa lưu lên máy chủ, sẽ tự thử lại');
+    showToast('Không kết nối được máy chủ, thay đổi chưa được lưu. Hệ thống sẽ tự thử lại.', 'error');
+  } finally {
+    saveInFlight = false;
+    if (savePending) pushToServer();
+  }
+}
+
+// Tự thử lưu lại khi có thay đổi chưa lưu được
+setInterval(() => {
+  if (hasUnsavedChanges && canWriteData() && !saveInFlight && !saveTimer) pushToServer();
+}, 30000);
+
+// Quay lại trang thì kiểm tra xem có ai vừa cập nhật không
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !hasUnsavedChanges && !saveInFlight && !saveTimer) {
+    loadFromServer({ quiet: true });
+  }
+});
+
+window.addEventListener('beforeunload', (e) => {
+  if (hasUnsavedChanges || saveInFlight || saveTimer) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
 
 function initApp() {
   restoreSessionRole();
@@ -1168,10 +1285,10 @@ function initApp() {
       if (!bestParsed.familyIntro) bestParsed.familyIntro = { preface: '', origin: '', photos: [] };
       if (!Array.isArray(bestParsed.familyIntro.photos)) bestParsed.familyIntro.photos = [];
       appData = bestParsed;
-      saveData();
+      writeLocalCache();
     } else {
       appData = JSON.parse(JSON.stringify(DEFAULT_DATA));
-      saveData();
+      writeLocalCache();
     }
   } catch (e) {
     appData = JSON.parse(JSON.stringify(DEFAULT_DATA));
@@ -1180,6 +1297,8 @@ function initApp() {
   setupTreePanHandlers();
   updateRoleUI();
   renderAll();
+  // Hiển thị ngay bản lưu trên máy, sau đó tải bản mới nhất từ máy chủ (bản máy chủ luôn được ưu tiên)
+  loadFromServer();
 }
 
 function normalizeMemberSpouses(m) {
@@ -1251,15 +1370,10 @@ function formatSpousesSummary(m) {
 }
 
 function saveData() {
-  try {
-    const serialized = JSON.stringify(appData);
-    localStorage.setItem(STORAGE_KEY, serialized);
-    window.name = 'GIAPHA_BACKUP:' + serialized;
-  } catch (e) {
-    showToast('Bộ nhớ trình duyệt gần đầy, hãy tải tệp sao lưu .JSON về máy!', 'error');
-  }
-  if (canWriteData() && !cloudBridge.isApplyingRemote) {
-    syncAllDataToCloud(false);
+  writeLocalCache();
+  if (canWriteData()) {
+    hasUnsavedChanges = true;
+    scheduleServerSave();
   }
 }
 
@@ -3185,108 +3299,7 @@ if (document.readyState === 'loading') {
 }
 </script>
 
-<!-- KẾT NỐI CƠ SỞ DỮ LIỆU ĐÁM MÂY & ĐỒNG BỘ THỜI GIAN THỰC -->
-<script type="module">
-import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-import { getFirestore, doc, setDoc, getDocs, deleteDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
-async function startCloudSync() {
-  try {
-    if (typeof __firebase_config === 'undefined' || !__firebase_config) {
-      setCloudStatus('offline', 'Chế độ ngoại tuyến trên máy');
-      return;
-    }
-
-    const firebaseConfig = JSON.parse(__firebase_config);
-    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
-    const app = initializeApp(firebaseConfig);
-    const auth = getAuth(app);
-    const db = getFirestore(app);
-
-    if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-      await signInWithCustomToken(auth, __initial_auth_token);
-    } else {
-      await signInAnonymously(auth);
-    }
-
-    const user = auth.currentUser;
-    if (!user) {
-      setCloudStatus('offline', 'Chế độ ngoại tuyến trên máy');
-      return;
-    }
-
-    cloudBridge.ready = true;
-    cloudBridge.user = user;
-    cloudBridge.db = db;
-    cloudBridge.appId = appId;
-    cloudBridge.fns = { doc, setDoc, getDocs, deleteDoc, onSnapshot, collection };
-
-    let metaInitialized = false;
-    const mainRef = doc(db, 'artifacts', appId, 'public', 'data', 'giapha_config', 'main');
-    onSnapshot(mainRef, async (snap) => {
-      if (snap.exists()) {
-        const data = snap.data();
-        cloudBridge.isApplyingRemote = true;
-        if (data.familyMeta) appData.familyMeta = data.familyMeta;
-        if (data.familyIntro) {
-          appData.familyIntro = {
-            preface: data.familyIntro.preface || '',
-            origin: data.familyIntro.origin || '',
-            photos: Array.isArray(data.familyIntro.photos) ? data.familyIntro.photos : []
-          };
-        }
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appData)); } catch (_) {}
-        renderAll();
-        cloudBridge.isApplyingRemote = false;
-        setCloudStatus('online', 'Đã đồng bộ đám mây');
-      } else if (!metaInitialized && canWriteData()) {
-        metaInitialized = true;
-        await setDoc(mainRef, {
-          familyMeta: appData.familyMeta,
-          familyIntro: appData.familyIntro,
-          updatedAt: new Date().toISOString()
-        });
-        setCloudStatus('online', 'Đã khởi tạo kho đám mây');
-      }
-    }, (err) => {
-      console.error('Lỗi lắng nghe thông tin chung:', err);
-      setCloudStatus('offline', 'Lưu cục bộ (Lỗi đồng bộ)');
-    });
-
-    let membersInitialized = false;
-    const membersCol = collection(db, 'artifacts', appId, 'public', 'data', 'giapha_members');
-    onSnapshot(membersCol, async (snapshot) => {
-      if (!snapshot.empty) {
-        const remoteMembers = [];
-        snapshot.forEach(d => remoteMembers.push(d.data()));
-        cloudBridge.isApplyingRemote = true;
-        appData.members = remoteMembers;
-        normalizeAllMembersSpouses();
-        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appData)); } catch (_) {}
-        renderAll();
-        cloudBridge.isApplyingRemote = false;
-        setCloudStatus('online', 'Đã đồng bộ đám mây');
-      } else if (!membersInitialized && appData.members.length > 0 && canWriteData()) {
-        membersInitialized = true;
-        for (const m of appData.members) {
-          await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'giapha_members', m.id), m);
-        }
-        setCloudStatus('online', 'Đã đồng bộ đám mây');
-      }
-    }, (err) => {
-      console.error('Lỗi lắng nghe danh sách thành viên:', err);
-      setCloudStatus('offline', 'Lưu cục bộ (Lỗi đồng bộ)');
-    });
-
-  } catch (err) {
-    console.error('Không thể kết nối đám mây:', err);
-    setCloudStatus('offline', 'Chế độ ngoại tuyến trên máy');
-  }
-}
-
-startCloudSync();
-</script>
 
 </body>
 </html>
